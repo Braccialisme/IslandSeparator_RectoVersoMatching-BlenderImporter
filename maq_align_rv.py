@@ -1,6 +1,6 @@
 """
-maq_align_rv.py  v5  (warp fixed)
-=================================
+maq_align_rv.py  v5  (warp fixed + unicode-safe I/O)
+====================================================
 Step 2b of the MAQ recto/verso pipeline.
 
 Two-stage alignment:
@@ -13,6 +13,12 @@ produced the perfect debug overlay, then crops the recto region out.
 Previously it (a) crashed on RGBA in rotate_mask, (b) baked the refined
 angle instead of the ICP angle that v_canvas was built with, and
 (c) reversed the rotate/resize order. All three are fixed below.
+
+PATCH (I/O): every cv2.imread / cv2.imwrite is replaced by imread_unicode /
+imwrite_unicode, which round-trip through open(path,'rb')/imdecode and
+imencode/open(path,'wb'). cv2's own file I/O silently fails on UNC paths
+(\\\\horus\\...) and on accented folder names on Windows; the byte-buffer
+approach does not. Decoding/encoding behaviour is otherwise identical.
 
 Output stored in manifest per pair:
   flip         : 'h' | 'v' | '180' | 'none'
@@ -44,17 +50,47 @@ DEBUG_SUBDIR = "align_debug"   # subfolder inside manifest folder
 SEARCH_RADIUS = 150
 
 
+# ── Unicode / UNC-safe image I/O ───────────────────────────────────────────────
+
+def imread_unicode(path, flags=cv2.IMREAD_UNCHANGED):
+    """cv2.imread replacement that handles unicode/accented + UNC paths on Windows.
+
+    Returns None on failure (same contract as cv2.imread)."""
+    try:
+        with open(str(path), 'rb') as f:
+            data = np.frombuffer(f.read(), dtype=np.uint8)
+        return cv2.imdecode(data, flags)
+    except Exception:
+        return None
+
+
+def imwrite_unicode(path, img) -> bool:
+    """cv2.imwrite replacement that handles unicode/accented + UNC paths on Windows.
+
+    Returns True on success, False on failure."""
+    try:
+        ext = Path(path).suffix.lower()
+        ok, buf = cv2.imencode(ext, img)
+        if not ok:
+            return False
+        with open(str(path), 'wb') as f:
+            f.write(buf.tobytes())
+        return True
+    except Exception:
+        return False
+
+
 # ── Image loading ─────────────────────────────────────────────────────────────
 
 def load_filled_mask(img_path: Path) -> np.ndarray:
     """Load image, return uint8 filled binary mask (255 inside shape, 0 outside)."""
-    img = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
+    img = imread_unicode(img_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(f"Cannot read {img_path}")
-    if img.shape[2] == 4:
+    if img.ndim == 3 and img.shape[2] == 4:
         alpha = img[:, :, 3]
     else:
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         _, alpha = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
 
     _, binary = cv2.threshold(alpha, 10, 255, cv2.THRESH_BINARY)
@@ -70,15 +106,15 @@ def load_filled_mask(img_path: Path) -> np.ndarray:
 
 
 def extract_contour(img_path: Path, n_pts: int):
-    img = cv2.imread(str(img_path), cv2.IMREAD_UNCHANGED)
+    img = imread_unicode(img_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         raise FileNotFoundError(f"Cannot read {img_path}")
     H, W = img.shape[:2]
 
-    if img.shape[2] == 4:
+    if img.ndim == 3 and img.shape[2] == 4:
         alpha = img[:, :, 3]
     else:
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         _, alpha = cv2.threshold(gray, 10, 255, cv2.THRESH_BINARY)
 
     _, binary = cv2.threshold(alpha, 10, 255, cv2.THRESH_BINARY)
@@ -267,12 +303,13 @@ def save_debug(r_canvas, v_canvas_aligned, out_path):
                                 interpolation=cv2.INTER_AREA)
     cv2.putText(canvas_rgb, "blue=recto  green=verso  cyan=overlap",
                 (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
-    cv2.imwrite(str(out_path), canvas_rgb)
+    if not imwrite_unicode(out_path, canvas_rgb):
+        raise IOError(f"Cannot write debug image {out_path}")
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def process_manifest(manifest_path: str):
+def process_manifest(manifest_path: str, force: bool = False):
     mpath  = Path(manifest_path)
     folder = mpath.parent
 
@@ -299,7 +336,22 @@ def process_manifest(manifest_path: str):
     print(f"Found {len(pairs)} pairs.\n")
     FLIPS = ['h', 'none', 'v', '180']
 
+    n_aligned = 0
+    n_skipped = 0
+
     for recto_entry, verso_entry in pairs:
+        # ── Incremental: skip pairs already aligned (unless --force) ──────────
+        # A pair is "done" when it carries an align_transform AND its aligned
+        # PNG still exists on disk. This lets a second pass re-align ONLY the
+        # pairs you added by hand, leaving finished work untouched.
+        if not force:
+            prev = recto_entry.get("verso_aligned_file")
+            if recto_entry.get("align_transform") and prev and (folder / prev).exists():
+                print(f"Skip (already aligned): {recto_entry['filename']}  ↔  {verso_entry['filename']}")
+                n_skipped += 1
+                continue
+        n_aligned += 1
+
         recto_path = folder / recto_entry["filename"]
         verso_path = folder / verso_entry["filename"]
         print(f"Aligning: {recto_entry['filename']}")
@@ -458,7 +510,7 @@ def process_manifest(manifest_path: str):
         aligned_dir.mkdir(exist_ok=True)
         warped_path = aligned_dir / warped_name
         try:
-            v_img = cv2.imread(str(verso_path), cv2.IMREAD_UNCHANGED)
+            v_img = imread_unicode(verso_path, cv2.IMREAD_UNCHANGED)
             if v_img is None:
                 raise FileNotFoundError(f"Cannot read {verso_path}")
             if v_img.ndim == 2:
@@ -501,7 +553,8 @@ def process_manifest(manifest_path: str):
                 padded[py:py + crop.shape[0], px:px + crop.shape[1]] = crop
                 crop = padded
 
-            cv2.imwrite(str(warped_path), crop)
+            if not imwrite_unicode(warped_path, crop):
+                raise IOError(f"Cannot write aligned image {warped_path}")
             recto_entry["verso_aligned_file"] = str(Path("aligned") / warped_name)
             verso_entry["verso_aligned_file"] = str(Path("aligned") / warped_name)
             print(f"  Aligned verso: {warped_name}")
@@ -514,6 +567,7 @@ def process_manifest(manifest_path: str):
         json.dump(manifest, f, indent=2, ensure_ascii=False)
 
     print(f"✓ Manifest updated: {mpath}")
+    print(f"  Aligned {n_aligned} pair(s) this run, skipped {n_skipped} already-aligned.")
     print(f"  Check *{DEBUG_SUFFIX} — blue=recto  green=verso  cyan=overlap.")
     print(f"  Good pairs: lots of cyan, low overlap score (<0.2).")
     print(f"  Sanity check: open aligned/<name>_aligned.png on top of the recto")
@@ -547,5 +601,7 @@ def _paste_mask(canvas: np.ndarray, mask: np.ndarray, ox: int, oy: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument("--force", action="store_true",
+                        help="re-align every pair, even ones already aligned")
     args = parser.parse_args()
-    process_manifest(args.manifest)
+    process_manifest(args.manifest, force=args.force)

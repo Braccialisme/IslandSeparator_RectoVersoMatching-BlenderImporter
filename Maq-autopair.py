@@ -19,7 +19,8 @@ How it works:
 Then open the result in the pairing GUI to confirm:
     python maq_pair_rv.py --manifest <manifest>_autopaired.json
 
-Needs maq_align_rv.py in the same folder (it reuses the contour/ICP helpers).
+Needs maq_align_rv.py in the same folder (it reuses the contour/ICP helpers
+AND its unicode/UNC-safe image loader, M.imread_unicode).
 """
 
 import json
@@ -46,8 +47,11 @@ BIG             = 1e6
 
 
 def colourfulness(path: Path) -> float:
-    """Hasler–Süsstrunk colourfulness inside the alpha mask. Painted recto > plain verso."""
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    """Hasler–Süsstrunk colourfulness inside the alpha mask. Painted recto > plain verso.
+
+    Uses M.imread_unicode so accented + UNC paths don't silently read as None
+    (which would return 0.0 and randomly mislabel recto/verso)."""
+    img = M.imread_unicode(path, cv2.IMREAD_UNCHANGED)
     if img is None:
         return 0.0
     if img.ndim == 2:

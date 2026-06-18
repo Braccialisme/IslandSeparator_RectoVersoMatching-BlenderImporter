@@ -3,10 +3,10 @@ maq_split_islands.py
 ====================
 Step 1 of the MAQ recto/verso pipeline.
 
-Reads a folder of alpha-channel PNGs (output of your détourage pipeline),
+Reads a folder of alpha-channel PNGs (output of the détourage pipeline),
 detects distinct "islands" (separate floating pieces) via contour analysis,
 crops each island tight with a small padding, and saves:
-  - output_islands/  → individual island PNGs (RGBA)
+  - output folder  → individual island PNGs (RGBA)
   - islands_manifest.json → metadata for Blender import
 
 Usage:
@@ -23,8 +23,8 @@ import argparse
 from pathlib import Path
 
 # ── CONFIG (override via CLI args or edit here) ──────────────────────────────
-INPUT_FOLDER  = r"\\horus\JOBS\France\OperaParis_MaquettesDecors\2026-02\01-Data\Images_Originals\Maquettes\Models\BMO_MAQ_255_Wagner_La_Walkyrie_1893\output_det"
-OUTPUT_FOLDER = r"C:\Users\iconem\Desktop\MAQ_ImportTest"
+INPUT_FOLDER  = r"H:\France\OperaParis_MaquettesDecors\2026-02\01-Data\Images_Originals\Maquettes\Models\BMO_MAQ_404_Wagner_Crepuscule_des_dieux_1908\output_det"
+OUTPUT_FOLDER = r"H:\France\OperaParis_MaquettesDecors\2026-02\01-Data\Images_Variants_JPG\Models\BMO_MAQ_404_Wagner_Crepuscule_des_dieux_1908"
 
 # Islands smaller than this fraction of the total image area are ignored (noise)
 MIN_ISLAND_AREA_RATIO = 0.001   # 0.1% of image area
@@ -33,12 +33,30 @@ CROP_PADDING = 20
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def find_islands(alpha: np.ndarray, min_area: int) -> list[dict]:
+def imread_unicode(path, flags=cv2.IMREAD_UNCHANGED):
+    """cv2.imread replacement that handles unicode/accented paths on Windows."""
+    try:
+        with open(str(path), 'rb') as f:
+            data = np.frombuffer(f.read(), dtype=np.uint8)
+        return cv2.imdecode(data, flags)
+    except Exception:
+        return None
+
+
+def imwrite_unicode(path, img):
+    """cv2.imwrite replacement that handles unicode/accented paths on Windows."""
+    ext = Path(path).suffix.lower()
+    _, buf = cv2.imencode(ext, img)
+    with open(str(path), 'wb') as f:
+        f.write(buf.tobytes())
+
+
+def find_islands(alpha: np.ndarray, min_area: int) -> list:
     """
     Given an alpha channel (H×W uint8), find distinct connected regions.
     Returns list of dicts: {contour, bbox: (x,y,w,h), area}
     """
-    # Threshold: anything with alpha > 10 is "content"
+    # Threshold: anything with alpha > 10 is content
     _, binary = cv2.threshold(alpha, 10, 255, cv2.THRESH_BINARY)
 
     # Morphological close to bridge tiny gaps within one piece
@@ -83,22 +101,25 @@ def process_folder(input_folder: str, output_folder: str):
         print(f"No PNG files found in {input_folder}")
         return
 
-    manifest = []  # will be written as JSON
+    manifest = []
 
     for src_file in source_files:
         print(f"\nProcessing: {src_file.name}")
-        img = cv2.imread(str(src_file), cv2.IMREAD_UNCHANGED)
+
+        img = imread_unicode(src_file, cv2.IMREAD_UNCHANGED)
 
         if img is None:
             print(f"  !! Could not read {src_file.name}, skipping")
             continue
 
         # Ensure RGBA
-        if img.shape[2] == 3:
-            img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
-            # No alpha — treat full image as one island
-            print(f"  No alpha channel — treating as single island")
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGRA)
             alpha = np.ones((img.shape[0], img.shape[1]), dtype=np.uint8) * 255
+        elif img.shape[2] == 3:
+            img = cv2.cvtColor(img, cv2.COLOR_BGR2BGRA)
+            alpha = np.ones((img.shape[0], img.shape[1]), dtype=np.uint8) * 255
+            print(f"  No alpha channel — treating as single island")
         else:
             alpha = img[:, :, 3]
 
@@ -112,46 +133,38 @@ def process_folder(input_folder: str, output_folder: str):
         for idx, island in enumerate(islands):
             crop = crop_island(img, island["bbox"], CROP_PADDING, img.shape)
 
-            # Build output filename
             out_name = f"{src_file.stem}_island_{idx:02d}.png"
             out_path = output_path / out_name
 
-            # Save as RGBA PNG
-            cv2.imwrite(str(out_path), crop)
+            # Unicode-safe write
+            imwrite_unicode(out_path, crop)
 
             crop_h, crop_w = crop.shape[:2]
 
-            # Compute crop position within source (before padding)
             x, y, w, h = island["bbox"]
             x1 = max(0, x - CROP_PADDING)
             y1 = max(0, y - CROP_PADDING)
 
             manifest.append({
-                "filename":      out_name,
-                "source_file":   src_file.name,
-                "island_index":  idx,
-                # Crop dimensions
-                "width_px":      crop_w,
-                "height_px":     crop_h,
-                # Crop position within the full source image (top-left corner)
-                "crop_x":        x1,
-                "crop_y":        y1,
-                # Full source image dimensions — used for true homothety in Blender
-                "source_width_px":  W,
-                "source_height_px": H,
-                # Normalized plane size (longest side = 1.0)
-                "plane_w":       crop_w / max(crop_w, crop_h),
-                "plane_h":       crop_h / max(crop_w, crop_h),
-                "aspect_ratio":  crop_w / crop_h,
-                # Pair info
-                "paired_with":   None,
-                "side":          None,
+                "filename":           out_name,
+                "source_file":        src_file.name,
+                "island_index":       idx,
+                "width_px":           crop_w,
+                "height_px":          crop_h,
+                "crop_x":             x1,
+                "crop_y":             y1,
+                "source_width_px":    W,
+                "source_height_px":   H,
+                "plane_w":            crop_w / max(crop_w, crop_h),
+                "plane_h":            crop_h / max(crop_w, crop_h),
+                "aspect_ratio":       crop_w / crop_h,
+                "paired_with":        None,
+                "side":               None,
             })
             print(f"  → Saved {out_name}  ({crop_w}×{crop_h}px)")
 
-    # Write manifest
     manifest_path = output_path / "islands_manifest.json"
-    with open(manifest_path, "w", encoding="utf-8") as f:
+    with open(str(manifest_path), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
 
     print(f"\n✓ Done. {len(manifest)} islands exported.")

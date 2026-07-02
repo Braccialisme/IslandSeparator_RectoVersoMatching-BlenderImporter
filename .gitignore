@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+aligned/
+align_debug/
+*_autopaired.json
+*.blend1

@@ -1,39 +1,44 @@
-# MAQ — Recto/Verso Reconstruction Tools
+# IslandSeparator · Recto/Verso Matching · Blender Importer
 
-Tooling for the **Opéra de Paris** project: 19th‑century scenographic scale models
-(*maquettes de décors*). Each cardboard piece was photographed **recto** (painted
-face) and **verso** (blank back) separately, rectified with ArUco markers. These
-tools detect the individual pieces, pair recto with verso, align the two sides
-like a real sheet of paper, and import the result into Blender as double‑sided,
-foldable planes for 3D assembly and publication (Gallica / national web library).
+Tooling for the **Opéra de Paris** project: 19th-century scenographic scale
+models (*maquettes de décors*). Each cardboard piece was photographed **recto**
+(painted face) and **verso** (blank back) separately, cross-polarized and
+rectified with ArUco markers. These tools detect the individual pieces, pair
+recto with verso, align the two sides like a real sheet of paper, and import the
+result into Blender as double-sided, foldable meshes for 3D assembly and
+publication (Gallica / national web library).
 
 ---
 
 ## Pipeline at a glance
 
 ```
-rectified PNGs
+rectified + cut-out PNGs
    │
-   ▼  maq_split_islands.py      detect & crop each floating piece → islands_manifest.json
+   ▼  maq_split_islands.py       detect & crop each floating piece → islands_manifest.json
    │
-   ▼  maq_pair_rv.py  (GUI)     assign recto/verso and pair islands by hand
+   ▼  maq_autopair.py            propose recto/verso pairs by shape (optional, non-destructive)
    │
-   ▼  maq_align_rv.py (+ GUI)   ICP + overlap minimisation → flip/rotation/offset,
-   │                            debug overlays, and aligned/<name>_aligned.png
+   ▼  maq_pair_rv.py  (GUI)      confirm / fix pairing and sides by hand
    │
-   ▼  maq_blender_import.py     one double‑sided foldable plane per pair, in Blender
+   ▼  maq_align_rv.py (+ GUI)    ICP + overlap minimisation → flip/rotation/offset,
+   │                             debug overlays, and aligned/<name>_aligned.png
+   │
+   ▼  maq_extract_contours.py    add each outline (+holes) to the manifest (for contour import)
+   │
+   ▼  maq_blender_import*.py      one double-sided foldable mesh per pair, in Blender
 ```
 
 Everything is keyed off a single `islands_manifest.json` that lives next to the
-images and gets enriched at each step.
+images and is enriched at each step.
 
 ---
 
 ## Install
 
 Requires Python 3.10+. Dependencies (from `pyproject.toml`): `numpy`,
-`opencv-python`, `pillow`, `pygltflib`, `scikit-image`, `scipy`. The GUIs use
-the standard‑library `tkinter`.
+`opencv-python`, `pillow`, `pygltflib`, `scikit-image`, `scipy`. The GUIs use the
+standard-library `tkinter`.
 
 With `uv` (recommended — reads `pyproject.toml` directly):
 
@@ -47,89 +52,115 @@ Or with pip:
 pip install numpy opencv-python pillow pygltflib scikit-image scipy
 ```
 
-The Blender importer runs **inside Blender** (Blender ships its own Python), so it
-doesn't need the environment above.
+Run every tool with **`uv run <script>.py`** so it uses the project environment.
+The Blender importers run **inside Blender** (Blender ships its own Python) and
+don't need this environment.
 
 ---
 
 ## Tools
 
 ### `maq_split_islands.py`
-Detects separate pieces ("islands") in each rectified/detoured alpha PNG, crops
+Detects separate pieces ("islands") in each rectified/cut-out alpha PNG, crops
 each one tight, and records size + filename in `islands_manifest.json`.
 
-### `maq_pair_rv.py` — pairing GUI
-Visual tool to mark each island as recto or verso and pair the two sides
-(piece names are random, so pairing is manual).
+### `maq_autopair.py` — automatic pairing (proposal)
+Proposes recto/verso pairs from outline shape (a torn piece and its back match
+almost exactly). Area pre-filter → ICP outline distance over all flips → global
+Hungarian assignment, keeping only mutual matches under a threshold. Within each
+pair the more colourful side is guessed as recto. **Non-destructive:** writes a
+new `<manifest>_autopaired.json` by default.
 
 ```bash
-python maq_pair_rv.py            # opens a file picker for the manifest
-python maq_pair_rv.py --manifest path/to/islands_manifest.json
+uv run maq_autopair.py --manifest path/to/islands_manifest.json --report-only   # print only
+uv run maq_autopair.py --manifest path/to/islands_manifest.json                 # write proposals
 ```
 
-Click two thumbnails, press **Space** to pair, **S** to save.
+Tune `--threshold` from the report (lower = stricter). Then confirm in the GUI.
+
+### `maq_pair_rv.py` — pairing GUI
+Visual tool to mark each island recto/verso and pair the two sides. Click two
+thumbnails, **Space** to pair, **R/V** to set the side, **S** to save.
+
+```bash
+uv run maq_pair_rv.py --manifest path/to/islands_manifest.json
+```
 
 ### `maq_align_rv.py` — alignment engine
 Two stages per pair:
 
-1. **ICP** on the outlines finds the best flip (`h` / `v` / `180` / `none`) and
-   in‑plane rotation.
-2. **Overlap minimisation** (Nelder‑Mead on the XOR of the filled masks) refines
+1. **ICP** on the outlines finds the best flip (`h`/`v`/`180`/`none`) and rotation.
+2. **Overlap minimisation** (Nelder-Mead on the XOR of the filled masks) refines
    translation and rotation together.
 
-Outputs, per pair, into the manifest (`align_transform`): flip, rotation,
-centroid‑to‑centroid offset, and two error metrics. It also writes:
-
-- `align_debug/<recto>_align_debug.png` — overlay where **blue = recto**,
-  **green = verso**, **cyan = overlap**. A good pair is mostly cyan.
-- `aligned/<verso>_aligned.png` — the verso warped into recto pixel space, so it
-  overlays the recto exactly. (Drop it over the recto in any image editor as a
-  sanity check — the silhouettes should match like the debug PNG.)
+Outputs per pair into the manifest (`align_transform`), plus:
+`align_debug/<recto>_align_debug.png` (blue = recto, green = verso, cyan =
+overlap) and `aligned/<verso>_aligned.png` (verso warped into recto space).
 
 ```bash
-python maq_align_rv.py --manifest path/to/islands_manifest.json
+uv run maq_align_rv.py --manifest path/to/islands_manifest.json
+uv run maq_align_rv.py --manifest path/to/islands_manifest.json --force   # re-align every pair
 ```
+
+By default it **skips pairs already aligned** (transform present *and* the
+aligned PNG still on disk), so a second pass only processes newly-added pairs;
+`--force` re-aligns everything. File I/O is unicode/UNC-safe (works on
+`\\horus\…` network paths and accented folder names on Windows).
 
 ### `maq_align_gui.py` — alignment GUI
-Front‑end for the engine above, for students who'd rather not use the terminal.
-Pick a manifest, set the search radius / contour points, toggle debug overlays,
-**Run Alignment**, and watch the log. The **Quality report** button lists every
-pair sorted by overlap error so you can spot the bad ones fast.
+Front-end for the engine, for students who'd rather not use the terminal. Pick a
+manifest, set search radius / contour points, toggle debug overlays, **Run
+Alignment**, watch the log. The **Quality report** button lists every pair sorted
+by overlap error (green < 0.15, amber < 0.30, red above).
 
 ```bash
-python maq_align_gui.py
+uv run maq_align_gui.py
 ```
 
-### `maq_blender_import.py` — Blender import
-Run inside Blender (paste in the Text editor and **Run Script**, or use the
-**MAQ** tab in the N‑panel → *Import from Manifest*). Each pair becomes **one
-subdivided plane** in the `MAQ_Sheets` collection:
-
-- Front face → recto texture, back face → aligned verso, switched in‑shader by
-  *Geometry → Backfacing*. Both use the same UVs, so a point on the sheet shows
-  the registered recto/verso on each side and stays aligned through folds.
-- The plane is a `SUBDIVISIONS × SUBDIVISIONS` grid (default 24) so it can be
-  creased and folded. Edit `SUBDIVISIONS` at the top of the file to taste.
-- Tuned for **Cycles** (materials are double‑sided automatically).
-
 ### `maq_check_alignment.py`
-Tiny standalone sanity check: prints the size and centroid of a recto and its
-aligned verso, plus the pixel delta. Superseded by the GUI's **Quality report**,
-but handy for a quick spot‑check on one pair.
+Tiny standalone check: prints size + centroid of a recto and its aligned verso,
+and the pixel delta. Superseded by the GUI's Quality report, but handy for a
+one-off spot-check.
+
+### `maq_extract_contours.py`
+Adds each recto's simplified outline (+ interior holes) to the manifest so the
+contour importer can build a shape-fitted mesh (Blender has no OpenCV, so this is
+precomputed here). Run before the contour importer.
+
+```bash
+uv run maq_extract_contours.py --manifest path/to/islands_manifest.json
+```
+
+### `maq_blender_import.py` — Blender import (rectangular)
+Run inside Blender (Text editor → Run, or the **MAQ** N-panel tab). Each pair
+becomes one subdivided **rectangular** plane in `MAQ_Sheets`: front face = recto,
+back face = aligned verso, switched by *Geometry → Backfacing*, both on the same
+UVs so they stay registered through folds. Grid is `SUBDIVISIONS × SUBDIVISIONS`
+so it can be creased. Tuned for **Cycles**.
+
+### `maq_blender_import_contour.py` — Blender import (contour-fitted)
+Same idea, but each pair is a mesh cut to the island outline (with holes) instead
+of a rectangle — better for edge-to-edge assembly and faithful thickness. Needs
+`maq_extract_contours.py` first. Objects land in `MAQ_Sheets_Contour`.
+
+### `maq_theme.py`
+Shared dark/purple tkinter theme used by the GUIs (matches the MAQ Process app).
 
 ---
 
 ## Notes & tips
 
-- **Folding:** use *Simple Deform → Bend* for straight creases, or proportional
-  editing on the subdivided grid for paper curl. If a folded face shows the wrong
-  side, its normal is flipped — select and **Mesh → Normals → Recalculate Outside**
-  (Shift+N).
-- **Thickness (épaisseur):** for a web viewer you can add a thin *Solidify*
-  modifier at export. Note this changes the recto/verso switch from *Backfacing*
-  to a face‑normal test (the bottom surface is no longer "backfacing").
-- **Image sizes:** alignment assumes recto and its aligned verso end up the same
-  pixel dimensions (they're warped into recto space). Confirm on a couple of pairs
+- **Folding:** *Simple Deform → Bend* for straight creases, or proportional
+  editing on the subdivided mesh for paper curl. Wrong-side face after a fold =
+  flipped normal → **Mesh → Normals → Recalculate Outside** (Shift+N).
+- **Thickness (épaisseur):** add a thin *Solidify* modifier at export for the web
+  viewer. Note this changes the recto/verso switch from *Backfacing* to a
+  face-normal test — not yet wired into the shader.
+- **Edge fidelity:** the torn outline is the fingerprint used by pairing and
+  alignment. Aggressive background removal that nibbles the edges hurts both;
+  prefer chroma-key over aggressive rembg where possible.
+- **Image sizes:** alignment warps the verso into recto pixel space, so a recto
+  and its aligned verso end up the same dimensions. Confirm on a couple of pairs
   before batching.
 
 ---
@@ -137,15 +168,25 @@ but handy for a quick spot‑check on one pair.
 ## Project layout
 
 ```
-BlenderImportTools/
-├── maq_split_islands.py
-├── maq_pair_rv.py          # pairing GUI
-├── maq_align_rv.py         # alignment engine
-├── maq_align_gui.py        # alignment GUI
-├── maq_blender_import.py   # Blender importer
-├── maq_check_alignment.py  # quick numeric check
-├── maq_theme.py            # shared GUI theme
-├── main.py
+.
+├── maq_split_islands.py          # island detection → manifest
+├── maq_autopair.py               # shape-based pairing proposal
+├── maq_pair_rv.py                # pairing GUI
+├── maq_align_rv.py               # alignment engine
+├── maq_align_gui.py              # alignment GUI
+├── maq_extract_contours.py       # outline extraction into manifest
+├── maq_blender_import.py         # Blender importer (rectangular)
+├── maq_blender_import_contour.py # Blender importer (contour-fitted)
+├── maq_check_alignment.py        # quick numeric check
+├── maq_theme.py                  # shared GUI theme
+├── main.py                       # TODO: describe (entry point?)
+├── WinIslandProcess.py           # TODO: describe (processing GUI: unwrap + détourage?)
+├── MAQ_Procces_AllInThree_V1.py  # TODO: describe / or remove if superseded
+├── MAQ_Procces_Autopair_Test.py  # TODO: describe / or remove if a scratch test
+├── assets/                       # TODO: describe
 ├── pyproject.toml
 └── README.md
 ```
+
+> The four **TODO** entries are files I couldn't document precisely — fill in a
+> one-line description or delete the ones that were scratch/experiments.

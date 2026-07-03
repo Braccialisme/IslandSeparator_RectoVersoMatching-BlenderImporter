@@ -161,6 +161,8 @@ def import_islands(manifest_path):
     for entry in manifest:
         fname   = entry["filename"]
         partner = entry.get("paired_with")
+        if entry.get("ignore"):          # ArUco / colour chart / ID card
+            continue
         if not partner or fname in processed:
             continue
         if entry.get("side") != "recto":
@@ -261,4 +263,3 @@ def unregister():
 if __name__ == "__main__":
     register()
     import_islands(MANIFEST_PATH)
-    

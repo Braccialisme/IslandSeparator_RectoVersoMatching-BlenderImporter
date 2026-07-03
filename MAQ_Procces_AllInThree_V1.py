@@ -13,8 +13,70 @@ BASE_VARIANTS  = r"\\horus\JOBS\France\OperaParis_MaquettesDecors\2026-02\01-Dat
 SCRIPT_DIR     = os.path.dirname(os.path.abspath(__file__))
 
 SPLIT_SCRIPT   = os.path.join(SCRIPT_DIR, "maq_split_islands.py")
-PAIR_SCRIPT    = os.path.join(SCRIPT_DIR, "Maq-autopair.py")
+PAIR_SCRIPT    = os.path.join(SCRIPT_DIR, "maq_autopair.py")   # was "Maq-autopair.py" (wrong name)
+PAIR_RV_SCRIPT = os.path.join(SCRIPT_DIR, "maq_pair_rv.py")    # review/fix GUI
 ALIGN_SCRIPT   = os.path.join(SCRIPT_DIR, "maq_align_rv.py")
+
+# Browse dialogs start here if the hardcoded base doesn't exist for this shoot.
+BASE_FALLBACK  = r"\\horus\JOBS\France"
+
+# Sub-folders that can sit under a shoot root. Used to normalize a pasted path
+# back to the shoot root no matter how deep the user points (root, output_det,
+# output_islands, input/JPG, …).
+SHOOT_SUBFOLDERS = {
+    "input", "jpg", "debug",
+    "output", "output_det", "output_islands", "islands",
+}
+
+# Marker segments that distinguish the two NAS trees, so an Originals shoot
+# path can be turned into its Variants twin for ANY date/category folder
+# (not just the hardcoded 2026-02 one).
+ORIG_MARKER = os.path.join("Images_Originals", "Maquettes", "Models")
+VAR_MARKER  = os.path.join("Images_Variants_JPG", "Models")
+
+
+def derive_shoot_root(path):
+    """Strip trailing known sub-folders so we always land on the shoot root,
+    whether the user pasted the root, its 'output_det', 'output_islands',
+    'input/JPG', etc."""
+    if not path:
+        return path
+    p = os.path.normpath(path)
+    parts = p.split(os.sep)
+    # keep at least 3 parts so a UNC host/share (\\\\horus\\JOBS) is never eaten
+    while len(parts) > 2 and parts[-1].lower() in SHOOT_SUBFOLDERS:
+        parts = parts[:-1]
+    return os.sep.join(parts) or p
+
+
+def _ci_replace(path, a, b):
+    """Case-insensitive replace of the first occurrence of `a` with `b`."""
+    lo, la = path.lower(), a.lower()
+    i = lo.find(la)
+    return None if i == -1 else path[:i] + b + path[i + len(a):]
+
+
+def originals_to_variants(orig_root):
+    """Map an Originals shoot path to its Variants twin, preserving whatever
+    date/category folders sit above it. None if it isn't an Originals path."""
+    p = os.path.normpath(orig_root)
+    for a, b in ((ORIG_MARKER, VAR_MARKER),
+                 ("Images_Originals", "Images_Variants_JPG")):
+        out = _ci_replace(p, a, b)
+        if out:
+            return os.path.normpath(out)
+    return None
+
+
+def existing_ancestor(path, fallback=BASE_FALLBACK):
+    """Nearest existing folder at or above `path` (for a sane browse start)."""
+    p = path
+    while p and not os.path.isdir(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return p if p and os.path.isdir(p) else fallback
 
 # =============================
 # THEME
@@ -71,6 +133,7 @@ class App(tk.Tk):
         self._run_align  = tk.BooleanVar(value=True)
         self._threshold  = tk.DoubleVar(value=0.06)
         self._report_only = tk.BooleanVar(value=False)
+        self._review_pairs = tk.BooleanVar(value=True)
         self._running    = False
 
         self._build_ui()
@@ -100,12 +163,15 @@ class App(tk.Tk):
                  bg=CARD, fg=DIM).pack(anchor="w")
         row1 = tk.Frame(c1, bg=CARD)
         row1.pack(fill="x", pady=(4, 8))
-        tk.Entry(row1, textvariable=self._orig_path,
+        self._orig_entry = tk.Entry(row1, textvariable=self._orig_path,
                  font=F_MONO, bg=CARD2, fg=TEXT,
                  insertbackground=ACCENT, relief="flat",
                  highlightthickness=1, highlightbackground=BORDER,
-                 highlightcolor=ACCENT).pack(
+                 highlightcolor=ACCENT)
+        self._orig_entry.pack(
             side="left", fill="x", expand=True, ipady=7, ipadx=10)
+        self._orig_entry.bind("<Return>",   lambda e: self._normalize_orig())
+        self._orig_entry.bind("<FocusOut>", lambda e: self._normalize_orig())
         self._mkbtn(row1, "Browse", self._browse_orig, small=True).pack(
             side="left", padx=(8, 0))
 
@@ -114,12 +180,15 @@ class App(tk.Tk):
                  bg=CARD, fg=DIM).pack(anchor="w")
         row2 = tk.Frame(c1, bg=CARD)
         row2.pack(fill="x", pady=(4, 0))
-        tk.Entry(row2, textvariable=self._var_path,
+        self._var_entry = tk.Entry(row2, textvariable=self._var_path,
                  font=F_MONO, bg=CARD2, fg=TEXT,
                  insertbackground=ACCENT, relief="flat",
                  highlightthickness=1, highlightbackground=BORDER,
-                 highlightcolor=ACCENT).pack(
+                 highlightcolor=ACCENT)
+        self._var_entry.pack(
             side="left", fill="x", expand=True, ipady=7, ipadx=10)
+        self._var_entry.bind("<Return>",   lambda e: self._normalize_var())
+        self._var_entry.bind("<FocusOut>", lambda e: self._normalize_var())
         self._mkbtn(row2, "Browse", self._browse_var, small=True).pack(
             side="left", padx=(8, 0))
 
@@ -173,6 +242,8 @@ class App(tk.Tk):
 
         self._toggle(c3, "Report only  (propose pairs, write nothing)",
                      self._report_only).pack(anchor="w", pady=(10, 0))
+        self._toggle(c3, "Review / fix pairs before align  (opens the pairing window)",
+                     self._review_pairs).pack(anchor="w", pady=(4, 0))
 
         # ── Run row
         run_row = tk.Frame(outer, bg=BG)
@@ -231,22 +302,48 @@ class App(tk.Tk):
         )
 
     # ============================================================= Actions ==
+    def _fill_variants_from_orig(self, orig_root):
+        """Derive the Variants twin from the Originals shoot path (any
+        date/category), falling back to the hardcoded base + shoot name."""
+        twin = originals_to_variants(orig_root)
+        if not twin:
+            shoot = os.path.basename(orig_root.rstrip("\\/"))
+            twin = os.path.normpath(os.path.join(BASE_VARIANTS, shoot))
+        self._var_path.set(twin)
+
     def _browse_orig(self):
-        path = filedialog.askdirectory(initialdir=BASE_ORIGINALS,
-                                       title="Select MAQ shoot folder (Originals)")
+        path = filedialog.askdirectory(
+            initialdir=existing_ancestor(BASE_ORIGINALS),
+            title="Select MAQ shoot folder (Originals) — root or a sub-folder is fine")
         if path:
-            norm = os.path.normpath(path).rstrip(os.sep)
-            self._orig_path.set(norm)
-            # Auto-fill variants path with same shoot folder name
-            shoot_name = os.path.basename(norm)
-            var = os.path.normpath(os.path.join(BASE_VARIANTS, shoot_name))
-            self._var_path.set(var)
+            root = derive_shoot_root(path)
+            self._orig_path.set(root)
+            self._fill_variants_from_orig(root)
 
     def _browse_var(self):
-        path = filedialog.askdirectory(initialdir=BASE_VARIANTS,
-                                       title="Select MAQ shoot folder (Variants)")
+        path = filedialog.askdirectory(
+            initialdir=existing_ancestor(BASE_VARIANTS),
+            title="Select MAQ shoot folder (Variants) — root or a sub-folder is fine")
         if path:
-            self._var_path.set(os.path.normpath(path).rstrip(os.sep))
+            self._var_path.set(derive_shoot_root(path))
+
+    def _normalize_orig(self):
+        raw = self._orig_path.get().strip()
+        if not raw:
+            return
+        root = derive_shoot_root(raw)
+        if root != raw:
+            self._orig_path.set(root)
+        # auto-fill variants only if the user hasn't set one yet
+        if not self._var_path.get().strip():
+            self._fill_variants_from_orig(root)
+
+    def _normalize_var(self):
+        raw = self._var_path.get().strip()
+        if raw:
+            root = derive_shoot_root(raw)
+            if root != raw:
+                self._var_path.set(root)
 
     def _clear_log(self):
         self._log_box.config(state="normal")
@@ -256,17 +353,28 @@ class App(tk.Tk):
     def _run(self):
         if self._running:
             return
-        orig = self._orig_path.get().strip()
-        var  = self._var_path.get().strip()
+        orig = derive_shoot_root(self._orig_path.get().strip())
+        var  = derive_shoot_root(self._var_path.get().strip())
 
         if not orig:
             self._log("No Originals folder selected.", "error"); return
         if not var:
             self._log("No Variants folder selected.", "error"); return
+        # reflect the normalized paths back into the fields
+        self._orig_path.set(orig)
+        self._var_path.set(var)
+
         if not os.path.exists(orig):
             self._log(f"Originals path does not exist: {orig}", "error"); return
         if not any([self._run_split.get(), self._run_pair.get(), self._run_align.get()]):
             self._log("Select at least one pipeline step.", "error"); return
+
+        # make sure the Variants shoot folder + output_islands exist to write into
+        try:
+            os.makedirs(os.path.join(var, "output_islands"), exist_ok=True)
+        except Exception as e:
+            self._log(f"Could not create output_islands under Variants: {e}", "error")
+            return
 
         self._running = True
         self._btn_run.config(state="disabled", text="Running...")
@@ -328,16 +436,32 @@ class App(tk.Tk):
                 if not ok:
                     self._log("Auto-pair failed.", "error")
 
+        # Which manifest carries the pairings (autopaired if it exists)
+        autopaired = os.path.join(os.path.dirname(manifest_path),
+                                   "islands_manifest_autopaired.json")
+        pair_manifest = autopaired if os.path.exists(autopaired) else manifest_path
+
+        # ── Review / fix pairs (interactive, blocks until the window closes)
+        if (ok and self._review_pairs.get()
+                and os.path.exists(pair_manifest)
+                and (self._run_pair.get() or self._run_align.get())):
+            self._log("\n▶ Review pairs — pairing window open.", "accent")
+            self._log("   Fix any misses, press S to save, then CLOSE the window "
+                      "to continue to align.", "dim")
+            self._set_status("Waiting for pairing window…")
+            self._run_script(PAIR_RV_SCRIPT, ["--manifest", pair_manifest])
+            self._log("Pairing window closed — continuing.", "dim")
+
         # ── Step 3: Align
         if ok and self._run_align.get():
             next_step("Align")
-            # After autopair, use _autopaired.json if it exists, else original
-            autopaired = os.path.join(os.path.dirname(manifest_path),
-                                       "islands_manifest_autopaired.json")
-            align_manifest = autopaired if os.path.exists(autopaired) else manifest_path
-            self._log(f"Using manifest: {os.path.basename(align_manifest)}", "dim")
+            # re-check: the review may have just created the autopaired file, or
+            # the user may have saved edits into it
+            if os.path.exists(autopaired):
+                pair_manifest = autopaired
+            self._log(f"Using manifest: {os.path.basename(pair_manifest)}", "dim")
 
-            ok = self._run_script(ALIGN_SCRIPT, ["--manifest", align_manifest])
+            ok = self._run_script(ALIGN_SCRIPT, ["--manifest", pair_manifest])
             if not ok:
                 self._log("Align failed.", "error")
 

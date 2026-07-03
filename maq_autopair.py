@@ -121,7 +121,11 @@ def autopair(manifest_path: str, out_path: str | None, inplace: bool, report_onl
         manifest = json.load(f)
 
     print(f"Loading {len(manifest)} islands…")
-    islands = [isl for e in manifest if (isl := load_island(folder, e)) is not None]
+    kept = [e for e in manifest if not e.get("ignore")]
+    skipped = len(manifest) - len(kept)
+    if skipped:
+        print(f"  ({skipped} tagged junk skipped — markers/cards/charts)")
+    islands = [isl for e in kept if (isl := load_island(folder, e)) is not None]
     N = len(islands)
     print(f"{N} islands with valid outlines.\n")
     if N < 2:

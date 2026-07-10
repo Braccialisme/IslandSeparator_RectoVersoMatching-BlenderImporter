@@ -71,6 +71,7 @@ class AlignGUI(tk.Tk):
         self.search_var  = tk.StringVar(value=str(align.SEARCH_RADIUS))
         self.contour_var = tk.StringVar(value=str(align.N_CONTOUR_PTS))
         self.debug_var   = tk.BooleanVar(value=align.SAVE_DEBUG)
+        self.flip_var    = tk.StringVar(value="h")
 
         self._field(opt, "Search radius (px)", self.search_var, 0,
                     "How far to look for the verso offset. Bigger = slower.")
@@ -83,6 +84,21 @@ class AlignGUI(tk.Tk):
             activebackground=T.PANEL, activeforeground=T.TEXT,
             highlightthickness=0, borderwidth=0, anchor="w")
         chk.grid(row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        # Verso mirror axis. A real back-of-sheet is a mirror, never a rotation,
+        # so only h/v are offered. Axis is a property of the capture rig, so one
+        # fixed value for the whole batch is correct; 'auto' picks per-pair.
+        tk.Label(opt, text="Flip axis", font=T.FONT_B, bg=T.PANEL, fg=T.TEXT
+                 ).grid(row=3, column=0, sticky="w", pady=(10, 0))
+        flip_menu = tk.OptionMenu(opt, self.flip_var, "h", "v", "auto")
+        flip_menu.config(bg=T.FIELD_BG, fg=T.TEXT, font=T.FONT,
+                         activebackground=T.ACCENT, activeforeground="white",
+                         highlightthickness=0, borderwidth=0)
+        flip_menu["menu"].config(bg=T.FIELD_BG, fg=T.TEXT)
+        flip_menu.grid(row=3, column=1, sticky="w", padx=(14, 0), pady=(10, 0))
+        tk.Label(opt, text="h = flip left-right, v = up-down (matches the rig).",
+                 font=T.FONT_SM, bg=T.PANEL, fg=T.DIM
+                 ).grid(row=3, column=2, sticky="w", padx=(14, 0), pady=(10, 0))
 
         # Actions
         act = tk.Frame(root, bg=T.BG); act.pack(fill="x", pady=(0, 12))
@@ -201,7 +217,7 @@ class AlignGUI(tk.Tk):
             stream = _Stream(self.q)
             try:
                 with redirect_stdout(stream):
-                    align.process_manifest(mp)
+                    align.process_manifest(mp, flip_axis=self.flip_var.get())
                 self.q.put(("__done__", True))
             except Exception:
                 import traceback

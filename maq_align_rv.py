@@ -309,7 +309,7 @@ def save_debug(r_canvas, v_canvas_aligned, out_path):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def process_manifest(manifest_path: str, force: bool = False):
+def process_manifest(manifest_path: str, force: bool = False, flip_axis: str = "h"):
     mpath  = Path(manifest_path)
     folder = mpath.parent
 
@@ -334,7 +334,26 @@ def process_manifest(manifest_path: str, force: bool = False):
         processed.add(partner)
 
     print(f"Found {len(pairs)} pairs.\n")
-    FLIPS = ['h', 'none', 'v', '180']
+
+    # A physical verso is the SAME piece seen from the back = a MIRROR of the
+    # recto (a reflection, determinant -1): 'h' or 'v'. 'none' and '180' are
+    # rotations (determinant +1, orientation-preserving) — they can only match
+    # a near-symmetric torn outline by luck, and when they win by a razor-thin
+    # ICP margin the verso is baked with the wrong handedness and the face reads
+    # inverted in Blender. So we NEVER offer rotations as flip candidates.
+    #
+    # Which mirror axis is correct is a property of the capture rig, not the
+    # piece: the sheet is flipped over one consistent edge for the whole shoot.
+    # Deciding it per-piece (old FLIPS=['h','none','v','180']) let a few pieces
+    # pick the wrong axis and invert. Default to a single fixed axis for the
+    # whole batch; use 'auto' only if the rig axis genuinely varied.
+    if flip_axis == "auto":
+        FLIPS = ['h', 'v']            # mirrors only, chosen per-piece by ICP
+    elif flip_axis in ("h", "v"):
+        FLIPS = [flip_axis]           # one fixed mirror axis for the whole batch
+    else:
+        raise ValueError(f"flip_axis must be 'h', 'v', or 'auto', got {flip_axis!r}")
+    print(f"Flip candidates: {FLIPS}  (flip_axis={flip_axis})\n")
 
     n_aligned = 0
     n_skipped = 0
@@ -372,7 +391,7 @@ def process_manifest(manifest_path: str, force: bool = False):
 
         # ── Stage 1: ICP — find best flip + rotation ──────────────────────────
         best_icp_error = float("inf")
-        best_flip  = "h"
+        best_flip  = FLIPS[0]
         best_angle = 0.0
 
         for flip in FLIPS:
@@ -603,5 +622,10 @@ if __name__ == "__main__":
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
     parser.add_argument("--force", action="store_true",
                         help="re-align every pair, even ones already aligned")
+    parser.add_argument("--flip-axis", choices=["h", "v", "auto"], default="h",
+                        help="verso mirror axis. 'h'/'v' = one fixed axis for "
+                             "the whole batch (recommended — matches the capture "
+                             "rig). 'auto' = pick h or v per pair by ICP. Never "
+                             "uses rotations, which invert the face.")
     args = parser.parse_args()
-    process_manifest(args.manifest, force=args.force)
+    process_manifest(args.manifest, force=args.force, flip_axis=args.flip_axis)

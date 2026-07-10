@@ -99,8 +99,19 @@ overlap) and `aligned/<verso>_aligned.png` (verso warped into recto space).
 
 ```bash
 uv run maq_align_rv.py --manifest path/to/islands_manifest.json
-uv run maq_align_rv.py --manifest path/to/islands_manifest.json --force   # re-align every pair
+uv run maq_align_rv.py --manifest path/to/islands_manifest.json --force            # re-align every pair
+uv run maq_align_rv.py --manifest path/to/islands_manifest.json --flip-axis v      # verso flipped top-bottom
 ```
+
+**Flip axis (`--flip-axis h|v|auto`, default `h`).** A verso is the *back* of the
+sheet, so aligning it to the recto is always a **mirror** (`h` = left-right,
+`v` = up-down), never a rotation. Which mirror axis is correct is fixed by the
+capture rig — the sheet is flipped over one consistent edge for the whole shoot —
+so pick `h` or `v` once for the batch and leave it. The old behaviour also tried
+rotations (`none`/`180`) and chose per-piece; on near-symmetric torn outlines a
+rotation would occasionally win by a hair and bake the verso with the wrong
+handedness, **inverting the face** in Blender. That's gone. Use `auto` (tries
+`h` and `v` per pair) only if a shoot genuinely mixed both flip directions.
 
 By default it **skips pairs already aligned** (transform present *and* the
 aligned PNG still on disk), so a second pass only processes newly-added pairs;

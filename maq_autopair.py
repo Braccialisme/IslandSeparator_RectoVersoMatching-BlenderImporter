@@ -10,9 +10,12 @@ How it works:
      SAME torn piece, mirrored — so their outlines match almost exactly.
   2. Cheap pre-filter: a real pair has nearly equal area (drops most non-pairs).
   3. For surviving candidates, reuse maq_align_rv's ICP to score outline
-     distance over all flips; take the best.
+     distance over MIRROR flips only (a verso is a reflection of its recto —
+     rotation matches are different pieces), with a penalty on any size gap.
   4. Solve a global one-to-one assignment (Hungarian) and keep only mutual,
      below-threshold matches. Noise / single-sided islands stay unpaired.
+     Pairs whose runner-up scored nearly as well are flagged AMBIG (series of
+     look-alike pieces) and must be confirmed by hand in the GUI.
   5. Within each pair, the more colourful side is labelled recto (painted),
      the plainer one verso. (Shape can't tell sides apart; colour can.)
 
@@ -42,7 +45,21 @@ MATCH_ICP_ITERS = 40      # ICP iterations per flip
 AREA_RATIO_MIN  = 0.75    # pre-filter: smaller_area / larger_area must exceed this
 MATCH_THRESHOLD = 0.06    # normalised outline distance below which a pair is accepted
 CHECK_BAND      = 1.6     # matches between THRESHOLD and THRESHOLD*this are flagged "check"
-FLIPS           = ("none", "h", "v", "180")
+# A verso is the BACK of the same piece = a MIRROR of the recto (reflection,
+# det -1). 'none'/'180' are rotations (det +1): they can only match two
+# DIFFERENT pieces that happen to share an outline — exactly the false pairs
+# that showed up inverted/mismatched in Blender. Mirrors only. Two axes are
+# kept (not one) because ICP is local: 'v' = 'h' + 180° and ICP won't reliably
+# climb to a 180° rotation from a 0° start.
+FLIPS           = ("h", "v")
+SCALE_W         = 0.25    # penalty weight on |log(ICP scale)| — true pairs are
+                          # ~same size after ArUco rectification, so a size gap
+                          # is evidence AGAINST a match (kills same-shape,
+                          # different-size series pieces pairing up)
+AMBIG_RATIO     = 1.25    # runner-up / best must exceed this or the pair is
+                          # flagged AMBIG (several near-identical candidates —
+                          # typical for series pieces — make the best match a
+                          # coin flip; a human must confirm those in the GUI)
 BIG             = 1e6
 
 
@@ -95,21 +112,27 @@ def load_island(folder: Path, entry: dict):
 
 
 def shape_distance(a: dict, b: dict) -> float:
-    """Best (min) normalised ICP residual aligning b's outline onto a's, over all flips."""
+    """Best (min) normalised ICP residual aligning b's MIRRORED outline onto a's.
+
+    Mirrors only (see FLIPS above) — a rotation match is a different piece, not
+    a verso. The ICP residual is already symmetric chamfer (maq_align_rv v6).
+    A scale-gap penalty is added: icp_rotation silently rescales b to a's diag,
+    so without it two same-shape pieces of different sizes scored as twins."""
     tgt = a["pts"]
     tgt_diag = a["diag"]
     best = BIG
     for flip in FLIPS:
         c = b["pts"].copy()
-        if flip in ("h", "180"):
+        if flip == "h":
             c[:, 0] = -c[:, 0]
-        if flip in ("v", "180"):
+        else:  # "v"
             c[:, 1] = -c[:, 1]
         try:
-            _, _, err = M.icp_rotation(c, tgt, MATCH_ICP_ITERS)
+            _, scale, err = M.icp_rotation(c, tgt, MATCH_ICP_ITERS)
         except Exception:
             continue
-        best = min(best, err / tgt_diag)
+        d = err / tgt_diag + SCALE_W * abs(np.log(max(scale, 1e-9)))
+        best = min(best, d)
     return best
 
 
@@ -146,6 +169,12 @@ def autopair(manifest_path: str, out_path: str | None, inplace: bool, report_onl
     row, col = linear_sum_assignment(D)
     perm = {r: c for r, c in zip(row, col)}
 
+    def runner_up(i, j):
+        """Best score i has with anyone OTHER than j (BIG if no other candidate)."""
+        m = np.ones(N, bool); m[i] = m[j] = False
+        row = D[i][m]
+        return float(row.min()) if row.size else BIG
+
     pairs, used = [], set()
     for i in range(N):
         j = perm.get(i)
@@ -154,16 +183,27 @@ def autopair(manifest_path: str, out_path: str | None, inplace: bool, report_onl
         if i in used or j in used or D[i, j] >= threshold:
             continue
         used.add(i); used.add(j)
+        # Lowe-style ratio test: if either side has a runner-up nearly as good
+        # as the chosen match, the pair is a coin flip between look-alike
+        # pieces (series décors!) — keep it, but flag it for human review.
+        d = float(D[i, j])
+        margin = min(runner_up(i, j), runner_up(j, i)) / max(d, 1e-9)
+        ambiguous = margin < AMBIG_RATIO
         # recto = more colourful (painted) side
         ri, vi = (i, j) if islands[i]["colour"] >= islands[j]["colour"] else (j, i)
-        pairs.append((ri, vi, D[i, j]))
+        pairs.append((ri, vi, d, ambiguous))
 
     # ── Report ────────────────────────────────────────────────────────────────
-    print(f"Proposed {len(pairs)} pairs (threshold {threshold:.3f}):\n")
-    for ri, vi, d in sorted(pairs, key=lambda x: x[2]):
-        flag = "        " if d < threshold / CHECK_BAND else "  CHECK "
+    n_ambig = sum(1 for *_, amb in pairs if amb)
+    print(f"Proposed {len(pairs)} pairs (threshold {threshold:.3f}, "
+          f"{n_ambig} ambiguous):\n")
+    for ri, vi, d, amb in sorted(pairs, key=lambda x: x[2]):
+        flag = "  AMBIG " if amb else ("        " if d < threshold / CHECK_BAND else "  CHECK ")
         print(f"{flag}{d:6.4f}  RECTO {islands[ri]['name']}")
         print(f"                 VERSO {islands[vi]['name']}")
+    if n_ambig:
+        print(f"\n⚠ {n_ambig} AMBIG pair(s): a runner-up scored nearly as well — "
+              f"look-alike series pieces. Verify these in the pairing GUI first.")
     unmatched = [islands[i]["name"] for i in range(N) if i not in used]
     if unmatched:
         print(f"\nUnmatched ({len(unmatched)}) — noise or single-sided:")
@@ -180,12 +220,13 @@ def autopair(manifest_path: str, out_path: str | None, inplace: bool, report_onl
         e["paired_with"] = None
         e.setdefault("side", e.get("side"))
     by_name = {e["filename"]: e for e in manifest}
-    for ri, vi, _ in pairs:
+    for ri, vi, d, amb in pairs:
         re_, ve = islands[ri]["entry"], islands[vi]["entry"]
-        by_name[re_["filename"]]["paired_with"] = ve["filename"]
-        by_name[ve["filename"]]["paired_with"]  = re_["filename"]
-        by_name[re_["filename"]]["side"] = "recto"
-        by_name[ve["filename"]]["side"] = "verso"
+        for k, side in ((re_["filename"], "recto"), (ve["filename"], "verso")):
+            by_name[k]["paired_with"]    = ve["filename"] if side == "recto" else re_["filename"]
+            by_name[k]["side"]           = side
+            by_name[k]["pair_score"]     = round(d, 4)   # lower = better match
+            by_name[k]["pair_ambiguous"] = amb           # runner-up almost as good — confirm by hand
 
     target = mpath if inplace else Path(out_path or mpath.with_name(mpath.stem + "_autopaired.json"))
     with open(target, "w", encoding="utf-8") as f:

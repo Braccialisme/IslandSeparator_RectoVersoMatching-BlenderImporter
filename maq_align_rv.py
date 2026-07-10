@@ -159,26 +159,48 @@ def apply_flip_mask(mask, flip):
 # ── Stage 1: ICP ─────────────────────────────────────────────────────────────
 
 def icp_rotation(src, tgt, n_iter):
-    """Rotation + scale ICP, centroid-subtracted inputs."""
-    src_diag = np.linalg.norm(src.max(0) - src.min(0))
-    tgt_diag = np.linalg.norm(tgt.max(0) - tgt.min(0))
-    scale = tgt_diag / src_diag if src_diag > 0 else 1.0
+    """Rotation + scale ICP, centroid-subtracted inputs.
+
+    v6 fixes:
+      • Kabsch recentring — tgt[idx] (the matched subset) has a non-zero
+        centroid in general, and Kabsch requires BOTH point sets centred on
+        their matched centroids. Skipping that mixed a translation component
+        into every rotation estimate and biased the recovered angle.
+      • Symmetric chamfer error — src→tgt alone lets a small outline nest
+        inside a bigger one with a deceptively low score; averaging both
+        directions kills that failure mode. (Scale of the value is comparable,
+        so existing thresholds stay valid.)
+      • Early exit when the incremental rotation is negligible.
+      • Scale from RMS radius, not bbox diagonal — the bbox diagonal changes
+        with rotation (up to ~√2 for elongated pieces), so the old estimate
+        was biased whenever the verso was rotated relative to the recto. RMS
+        distance from the centroid is rotation-invariant.
+    """
+    src_rms = np.sqrt((src ** 2).sum(1).mean())
+    tgt_rms = np.sqrt((tgt ** 2).sum(1).mean())
+    scale = tgt_rms / src_rms if src_rms > 0 else 1.0
     s = src * scale
     angle = 0.0
+    tree = cKDTree(tgt)          # tgt is static — build once
     for _ in range(n_iter):
-        tree = cKDTree(tgt)
         _, idx = tree.query(s)
-        H = s.T @ tgt[idx]
+        m  = tgt[idx]
+        sc = s - s.mean(0)
+        mc = m - m.mean(0)
+        H = sc.T @ mc
         U, S, Vt = np.linalg.svd(H)
         R = Vt.T @ U.T
         if np.linalg.det(R) < 0:
             Vt[-1, :] *= -1
             R = Vt.T @ U.T
+        step = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
         s = (R @ s.T).T
-        angle += np.degrees(np.arctan2(R[1, 0], R[0, 0]))
-    tree = cKDTree(tgt)
-    dists, _ = tree.query(s)
-    return float(angle), float(scale), float(np.mean(dists))
+        angle += step
+        if abs(step) < 1e-4:
+            break
+    d_st, _ = tree.query(s)
+    d_ts, _ = cKDTree(s).query(tgt)
+    return float(angle), float(scale), float((d_st.mean() + d_ts.mean()) / 2.0)
 
 
 def rotate_mask(mask, angle_deg, cx, cy):

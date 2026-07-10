@@ -66,10 +66,15 @@ each one tight, and records size + filename in `islands_manifest.json`.
 
 ### `maq_autopair.py` — automatic pairing (proposal)
 Proposes recto/verso pairs from outline shape (a torn piece and its back match
-almost exactly). Area pre-filter → ICP outline distance over all flips → global
-Hungarian assignment, keeping only mutual matches under a threshold. Within each
-pair the more colourful side is guessed as recto. **Non-destructive:** writes a
-new `<manifest>_autopaired.json` by default.
+almost exactly). Area pre-filter → ICP outline distance over **mirror flips
+only** (a verso is a reflection of its recto — rotation matches are different
+pieces) with a penalty on size mismatch → global Hungarian assignment, keeping
+only mutual matches under a threshold. Pairs whose runner-up scored nearly as
+well are flagged **AMBIG** in the report and in the manifest
+(`pair_ambiguous: true`) — typical for series of look-alike pieces; confirm
+those in the GUI first (`pair_score` sorts them). Within each pair the more
+colourful side is guessed as recto. **Non-destructive:** writes a new
+`<manifest>_autopaired.json` by default.
 
 ```bash
 uv run maq_autopair.py --manifest path/to/islands_manifest.json --report-only   # print only
@@ -89,7 +94,8 @@ uv run maq_pair_rv.py --manifest path/to/islands_manifest.json
 ### `maq_align_rv.py` — alignment engine
 Two stages per pair:
 
-1. **ICP** on the outlines finds the best flip (`h`/`v`/`180`/`none`) and rotation.
+1. **ICP** on the outlines finds the rotation for the configured mirror flip
+   (`--flip-axis h|v|auto` — see below).
 2. **Overlap minimisation** (Nelder-Mead on the XOR of the filled masks) refines
    translation and rotation together.
 
